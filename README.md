@@ -111,6 +111,7 @@ Use these when you want the `Send with HireOS` button on the candidate invite sc
 ### ATS webhook export
 
 - Configure the endpoint from `/settings`
+- Endpoint URLs must use HTTPS and resolve only to publicly routable addresses; redirects are not followed
 - Supported automatic export stages: `shortlisted`, `moved_to_next_round`, `hired`
 - HireOS signs webhook bodies with `X-HireOS-Signature` when you store a signing secret
 - Failed exports never block recruiter decisions; recruiters can retry from the candidate decision workspace

@@ -24,6 +24,7 @@ from app.db.models import (
     WebhookDeliveryStatus,
 )
 from app.services.secret_crypto import SecretCryptoService
+from app.services.webhook_security import PinnedWebhookTransport, WebhookDestinationError, WebhookDestinationValidator
 
 
 class ATSWebhookExportService:
@@ -31,6 +32,7 @@ class ATSWebhookExportService:
 
     def __init__(self) -> None:
         self.secret_crypto = SecretCryptoService()
+        self.destination_validator = WebhookDestinationValidator()
 
     def status(self, company: Company) -> dict[str, Any]:
         config = self._settings(company)
@@ -57,6 +59,9 @@ class ATSWebhookExportService:
         auth_token: str | None,
         signing_secret: str | None,
     ) -> dict[str, Any]:
+        if endpoint_url:
+            endpoint_url = self.destination_validator.validate(endpoint_url).url
+
         config = self._settings(company)
         config["enabled"] = enabled
         config["endpoint_url"] = endpoint_url
@@ -218,6 +223,13 @@ class ATSWebhookExportService:
         db.add(delivery)
         db.flush()
 
+        try:
+            destination = self.destination_validator.validate(config["endpoint_url"])
+        except WebhookDestinationError as exc:
+            delivery.status = WebhookDeliveryStatus.failed.value
+            delivery.error_message = str(exc)
+            return delivery
+
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "HireOS-AI/1.0",
@@ -233,8 +245,13 @@ class ATSWebhookExportService:
             headers["X-HireOS-Signature"] = f"sha256={signature}"
 
         try:
-            with httpx.Client(timeout=settings.ats_webhook_timeout_seconds) as client:
-                response = client.post(config["endpoint_url"], content=request_body, headers=headers)
+            with httpx.Client(
+                timeout=settings.ats_webhook_timeout_seconds,
+                follow_redirects=False,
+                trust_env=False,
+                transport=PinnedWebhookTransport(destination),
+            ) as client:
+                response = client.post(destination.url, content=request_body, headers=headers)
             delivery.response_status_code = response.status_code
             delivery.response_body = response.text[:4000]
             if 200 <= response.status_code < 300:
@@ -242,9 +259,9 @@ class ATSWebhookExportService:
             else:
                 delivery.status = WebhookDeliveryStatus.failed.value
                 delivery.error_message = f"Webhook returned status {response.status_code}"
-        except Exception as exc:
+        except (httpx.HTTPError, OSError):
             delivery.status = WebhookDeliveryStatus.failed.value
-            delivery.error_message = str(exc)
+            delivery.error_message = "Webhook request failed before receiving a response."
         return delivery
 
     def _build_candidate_payload(

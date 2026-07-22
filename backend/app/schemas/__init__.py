@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import AnyUrl, BaseModel, ConfigDict, EmailStr, Field, HttpUrl
 
 
 class ORMModel(BaseModel):
@@ -796,7 +796,7 @@ class ATSWebhookStatus(BaseModel):
 class ATSWebhookUpdateRequest(BaseModel):
     enabled: bool = False
     provider_label: str = "ATS webhook"
-    endpoint_url: AnyUrl | None = None
+    endpoint_url: HttpUrl | None = None
     auth_token: str | None = None
     signing_secret: str | None = None
     export_stages: list[str] = Field(default_factory=lambda: ["shortlisted", "moved_to_next_round", "hired"])
