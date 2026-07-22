@@ -46,7 +46,12 @@ class CalibrationReminderService:
             if calibration_case.status == "resolved":
                 continue
 
-            workspace = self.review_workspace.build(db, candidate_id=candidate.id, job_id=job.id)
+            workspace = self.review_workspace.build(
+                db,
+                company_id=company_id,
+                candidate_id=candidate.id,
+                job_id=job.id,
+            )
             if not workspace or not workspace.calibration_case:
                 continue
 

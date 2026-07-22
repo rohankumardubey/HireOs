@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.db.models import AnswerScore, Candidate, CandidateJobMatch, Interview, InterviewAnswer, Job, JobSkill, RecruiterDecision
 from app.db.session import get_db
-from app.dependencies.auth import get_current_user, get_primary_membership, require_roles
+from app.dependencies.auth import get_current_user, get_primary_membership, require_company_job, require_roles
 from app.schemas import (
     JobCreate,
     JobRead,
@@ -49,7 +49,7 @@ def serialize_job(job: Job) -> JobRead:
     return JobRead.model_validate(job)
 
 
-def fetch_ranking_snapshots(db: Session, job_id: str) -> list[RankingSnapshot]:
+def fetch_ranking_snapshots(db: Session, job: Job) -> list[RankingSnapshot]:
     rows = db.execute(
         select(
             Candidate.id,
@@ -68,7 +68,7 @@ def fetch_ranking_snapshots(db: Session, job_id: str) -> list[RankingSnapshot]:
         .outerjoin(InterviewAnswer, InterviewAnswer.interview_id == Interview.id)
         .outerjoin(AnswerScore, AnswerScore.answer_id == InterviewAnswer.id)
         .outerjoin(RecruiterDecision, RecruiterDecision.candidate_id == Candidate.id)
-        .where(CandidateJobMatch.job_id == job_id)
+        .where(CandidateJobMatch.job_id == job.id, Candidate.company_id == job.company_id)
         .group_by(
             Candidate.id,
             Candidate.name,
@@ -81,8 +81,7 @@ def fetch_ranking_snapshots(db: Session, job_id: str) -> list[RankingSnapshot]:
         )
     ).all()
 
-    job = db.get(Job, job_id)
-    total_required_skills = len((job.jd_analysis or {}).get("required_skills", [])) if job else 0
+    total_required_skills = len((job.jd_analysis or {}).get("required_skills", []))
 
     return [
         RankingSnapshot(
@@ -212,17 +211,15 @@ def list_jobs(current_user=Depends(get_current_user), db: Session = Depends(get_
 
 @router.get("/{job_id}", response_model=JobRead)
 def get_job(job_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> JobRead:
-    job = db.get(Job, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    membership = get_primary_membership(current_user, db)
+    job = require_company_job(db, membership.company_id, job_id)
     return serialize_job(job)
 
 
 @router.patch("/{job_id}", response_model=JobRead)
 def update_job(job_id: str, payload: JobUpdate, current_user=Depends(require_roles("admin", "recruiter")), db: Session = Depends(get_db)) -> JobRead:
-    job = db.get(Job, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    membership = get_primary_membership(current_user, db)
+    job = require_company_job(db, membership.company_id, job_id)
     data = payload.model_dump(exclude_none=True)
     required = data.pop("required_skills", None)
     preferred = data.pop("preferred_skills", None)
@@ -244,9 +241,8 @@ def update_job(job_id: str, payload: JobUpdate, current_user=Depends(require_rol
 
 @router.post("/{job_id}/parse", response_model=JobRead)
 def parse_job(job_id: str, current_user=Depends(require_roles("admin", "recruiter")), db: Session = Depends(get_db)) -> JobRead:
-    job = db.get(Job, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    membership = get_primary_membership(current_user, db)
+    job = require_company_job(db, membership.company_id, job_id)
     job.jd_analysis = ai.analyze_job(job)
     events.publish(
         db,
@@ -265,10 +261,12 @@ def parse_job(job_id: str, current_user=Depends(require_roles("admin", "recruite
 
 @router.get("/{job_id}/candidates")
 def job_candidates(job_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> list[dict]:
+    membership = get_primary_membership(current_user, db)
+    job = require_company_job(db, membership.company_id, job_id)
     rows = db.execute(
         select(Candidate, CandidateJobMatch)
         .join(CandidateJobMatch, CandidateJobMatch.candidate_id == Candidate.id)
-        .where(CandidateJobMatch.job_id == job_id)
+        .where(CandidateJobMatch.job_id == job.id, Candidate.company_id == membership.company_id)
     ).all()
     return [
         {
@@ -285,7 +283,9 @@ def job_candidates(job_id: str, current_user=Depends(get_current_user), db: Sess
 
 @router.get("/{job_id}/ranking", response_model=list[RankingEntry])
 def job_ranking(job_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> list[RankingEntry]:
-    snapshots = fetch_ranking_snapshots(db, job_id)
+    membership = get_primary_membership(current_user, db)
+    job = require_company_job(db, membership.company_id, job_id)
+    snapshots = fetch_ranking_snapshots(db, job)
     return build_ranking_entries(snapshots)
 
 
@@ -296,6 +296,7 @@ def job_shortlist_brief(
     db: Session = Depends(get_db),
 ) -> ShortlistBriefResponse:
     membership = get_primary_membership(current_user, db)
+    require_company_job(db, membership.company_id, job_id)
     try:
         result = shortlist_brief.build(db, company_id=membership.company_id, job_id=job_id)
     except ValueError as exc:
@@ -310,11 +311,10 @@ def simulate_job_ranking(
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RankingSimulationResponse:
-    job = db.get(Job, job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    membership = get_primary_membership(current_user, db)
+    job = require_company_job(db, membership.company_id, job_id)
 
-    snapshots = fetch_ranking_snapshots(db, job_id)
+    snapshots = fetch_ranking_snapshots(db, job)
     baseline = build_ranking_entries(snapshots)
     baseline_ranks = {entry.candidate_id: entry.rank for entry in baseline}
     baseline_scores = {entry.candidate_id: entry.final_score for entry in baseline}

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.dependencies.auth import get_current_user, get_primary_membership
+from app.dependencies.auth import get_current_user, get_primary_membership, require_company_job
 from app.schemas import AnalyticsOverview, ResponsibleAIDashboard
 from app.services.analytics import get_funnel, get_job_metrics, get_model_quality, get_overview
 from app.services.responsible_ai import build_responsible_ai_dashboard
@@ -21,6 +21,7 @@ def overview(current_user=Depends(get_current_user), db: Session = Depends(get_d
 @router.get("/jobs/{job_id}")
 def job_analytics(job_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> dict:
     membership = get_primary_membership(current_user, db)
+    require_company_job(db, membership.company_id, job_id)
     return get_job_metrics(db, membership.company_id, job_id)
 
 
