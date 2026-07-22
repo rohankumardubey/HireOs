@@ -21,6 +21,7 @@ from app.schemas import (
 )
 from app.services.ats_webhooks import ATSWebhookExportService
 from app.services.google_calendar import GoogleCalendarIntegrationService
+from app.services.webhook_security import WebhookDestinationError
 from app.services.zoom_calendar import ZoomCalendarIntegrationService
 
 router = APIRouter(prefix="/integrations", tags=["integrations"])
@@ -132,15 +133,18 @@ def update_ats_webhook(
     endpoint_url = str(payload.endpoint_url) if payload.endpoint_url else None
     if payload.enabled and not endpoint_url:
         raise HTTPException(status_code=400, detail="An endpoint URL is required before enabling ATS webhook export.")
-    status = ats_webhooks.update(
-        company,
-        enabled=payload.enabled,
-        endpoint_url=endpoint_url,
-        provider_label=payload.provider_label,
-        export_stages=payload.export_stages,
-        auth_token=payload.auth_token,
-        signing_secret=payload.signing_secret,
-    )
+    try:
+        status = ats_webhooks.update(
+            company,
+            enabled=payload.enabled,
+            endpoint_url=endpoint_url,
+            provider_label=payload.provider_label,
+            export_stages=payload.export_stages,
+            auth_token=payload.auth_token,
+            signing_secret=payload.signing_secret,
+        )
+    except WebhookDestinationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     db.refresh(company)
     return ATSWebhookStatus(**status)

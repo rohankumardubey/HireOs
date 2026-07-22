@@ -313,6 +313,8 @@ export default function SettingsPage() {
               <label className="block">
                 <span className="text-sm font-medium text-muted">Webhook endpoint URL</span>
                 <input
+                  type="url"
+                  inputMode="url"
                   className="mt-2 w-full rounded-2xl border border-border bg-white/80 px-4 py-3 outline-none"
                   placeholder="https://hooks.example-ats.com/hireos/candidates"
                   value={visibleATSForm.endpoint_url}
@@ -321,6 +323,9 @@ export default function SettingsPage() {
                     setATSForm({ ...visibleATSForm, endpoint_url: event.target.value });
                   }}
                 />
+                <span className="mt-2 block text-xs leading-5 text-muted">
+                  Use an HTTPS endpoint that resolves to a public address. Local and private network destinations are blocked.
+                </span>
               </label>
               <label className="block">
                 <span className="text-sm font-medium text-muted">Bearer token header</span>

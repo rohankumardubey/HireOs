@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,6 +17,7 @@ from app.api.routes import interviews as interviews_route
 import app.services.ats_webhooks as ats_webhooks_service
 from app.db.models import Company, Interview
 from app.db.session import SessionLocal, engine, init_db
+from app.services.webhook_security import WebhookDestinationValidator
 
 
 def extract_access_token(url: str) -> str:
@@ -1987,6 +1989,7 @@ def test_calibration_reminder_preview_and_run() -> None:
 
 
 def test_ats_webhook_export_flows_from_recruiter_decision(monkeypatch) -> None:
+    init_db()
     client = TestClient(main_module.app)
     email = f"ats+{uuid4().hex[:8]}@hireos.ai"
     company = f"ATS Co {uuid4().hex[:6]}"
@@ -2012,14 +2015,24 @@ def test_ats_webhook_export_flows_from_recruiter_decision(monkeypatch) -> None:
         status_code = 202
         text = "accepted"
 
+    monkeypatch.setattr(
+        WebhookDestinationValidator,
+        "_resolve_addresses",
+        lambda _self, _hostname, _port: {ip_address("93.184.216.34")},
+    )
+
     class DummyClient:
-        def __init__(self, timeout: int) -> None:
+        def __init__(self, *, timeout: int, follow_redirects: bool, trust_env: bool, transport) -> None:
             self.timeout = timeout
+            self.transport = transport
+            assert follow_redirects is False
+            assert trust_env is False
 
         def __enter__(self) -> "DummyClient":
             return self
 
         def __exit__(self, exc_type, exc, tb) -> bool:
+            self.transport.close()
             return False
 
         def post(self, url: str, content: str, headers: dict[str, str]) -> DummyResponse:
@@ -2161,3 +2174,87 @@ def test_ats_webhook_export_flows_from_recruiter_decision(monkeypatch) -> None:
     exports_after_retry = client.get(f"/api/v1/interviews/{interview_id}/ats-exports", headers=headers)
     assert exports_after_retry.status_code == 200
     assert len(exports_after_retry.json()) == 2
+
+
+def test_ats_webhook_rejects_private_destination() -> None:
+    init_db()
+    client = TestClient(main_module.app)
+    signup = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "full_name": "ATS Security Admin",
+            "email": f"ats-security+{uuid4().hex[:8]}@hireos.ai",
+            "password": "Demo@123",
+            "company_name": f"ATS Security Co {uuid4().hex[:6]}",
+            "role": "admin",
+        },
+    )
+    assert signup.status_code == 200
+    headers = {"Authorization": f"******"}
+
+    config = client.patch(
+        "/api/v1/integrations/ats-webhook",
+        headers=headers,
+        json={
+            "enabled": True,
+            "provider_label": "Unsafe endpoint",
+            "endpoint_url": "https://169.254.169.254/latest/meta-data",
+            "export_stages": ["shortlisted"],
+        },
+    )
+
+    assert config.status_code == 400
+    assert config.json()["detail"] == "ATS webhook endpoint must resolve only to public network addresses."
+
+
+def test_ats_webhook_revalidates_dns_before_delivery(monkeypatch) -> None:
+    init_db()
+    client = TestClient(main_module.app)
+    signup = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "full_name": "ATS DNS Admin",
+            "email": f"ats-dns+{uuid4().hex[:8]}@hireos.ai",
+            "password": "Demo@123",
+            "company_name": f"ATS DNS Co {uuid4().hex[:6]}",
+            "role": "admin",
+        },
+    )
+    assert signup.status_code == 200
+    headers = {"Authorization": f"******"}
+
+    resolution_count = 0
+
+    def resolve_addresses(_self, _hostname, _port):
+        nonlocal resolution_count
+        resolution_count += 1
+        address = "93.184.216.34" if resolution_count == 1 else "127.0.0.1"
+        return {ip_address(address)}
+
+    class UnexpectedClient:
+        def __init__(self, **_kwargs) -> None:
+            raise AssertionError("Blocked webhook destination must not create an HTTP client.")
+
+    monkeypatch.setattr(WebhookDestinationValidator, "_resolve_addresses", resolve_addresses)
+    monkeypatch.setattr(ats_webhooks_service.httpx, "Client", UnexpectedClient)
+
+    config = client.patch(
+        "/api/v1/integrations/ats-webhook",
+        headers=headers,
+        json={
+            "enabled": True,
+            "provider_label": "DNS-changing ATS",
+            "endpoint_url": "https://ats.example.com/webhooks/hireos",
+            "export_stages": ["shortlisted"],
+        },
+    )
+    assert config.status_code == 200
+
+    delivery = client.post("/api/v1/integrations/ats-webhook/test", headers=headers)
+
+    assert delivery.status_code == 200
+    assert delivery.json()["status"] == "failed"
+    assert delivery.json()["delivery"]["error_message"] == (
+        "ATS webhook endpoint must resolve only to public network addresses."
+    )
+    assert resolution_count == 2
