@@ -24,7 +24,14 @@ from app.db.models import (
     User,
 )
 from app.db.session import get_db
-from app.dependencies.auth import get_current_user, get_primary_membership, require_roles
+from app.dependencies.auth import (
+    get_current_user,
+    get_primary_membership,
+    require_company_candidate,
+    require_company_interview,
+    require_company_job,
+    require_roles,
+)
 from app.schemas import (
     ATSWebhookExportResponse,
     ATSWebhookTriggerResult,
@@ -77,11 +84,10 @@ def invite_candidate(
 ) -> InterviewInviteResponse:
     if payload.mode == "video" and payload.schedule_type == "scheduled" and not payload.scheduled_at:
         raise HTTPException(status_code=400, detail="Scheduled live interviews require a scheduled time")
-    candidate = db.execute(select(Candidate).options(selectinload(Candidate.skills)).where(Candidate.id == payload.candidate_id)).scalar_one_or_none()
-    job = db.execute(select(Job).options(selectinload(Job.skills)).where(Job.id == payload.job_id)).scalar_one_or_none()
-    if not candidate or not job:
-        raise HTTPException(status_code=404, detail="Candidate or job not found")
-    company = db.get(Company, job.company_id)
+    membership = get_primary_membership(current_user, db)
+    candidate = require_company_candidate(db, membership.company_id, payload.candidate_id)
+    job = require_company_job(db, membership.company_id, payload.job_id)
+    company = db.get(Company, membership.company_id)
     interview = Interview(
         company_id=job.company_id,
         candidate_id=candidate.id,
@@ -205,9 +211,8 @@ def send_interview_email(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> InterviewEmailSendResponse:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
     candidate = db.get(Candidate, interview.candidate_id)
     job = db.get(Job, interview.job_id)
     if not candidate or not job:
@@ -347,9 +352,14 @@ def list_interview_email_deliveries(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> list[NotificationDeliveryRead]:
+    membership = get_primary_membership(current_user, db)
+    require_company_interview(db, membership.company_id, interview_id)
     rows = db.execute(
         select(NotificationDelivery)
-        .where(NotificationDelivery.interview_id == interview_id)
+        .where(
+            NotificationDelivery.interview_id == interview_id,
+            NotificationDelivery.company_id == membership.company_id,
+        )
         .order_by(NotificationDelivery.created_at.desc())
     ).scalars().all()
     return [NotificationDeliveryRead.model_validate(row) for row in rows]
@@ -361,6 +371,8 @@ def list_interview_ats_exports(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> list[WebhookDeliveryRead]:
+    membership = get_primary_membership(current_user, db)
+    require_company_interview(db, membership.company_id, interview_id)
     rows = ats_webhooks.list_deliveries(db, interview_id=interview_id)
     return [WebhookDeliveryRead.model_validate(row) for row in rows]
 
@@ -371,10 +383,9 @@ def export_interview_to_ats(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> ATSWebhookExportResponse:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
-    company = db.get(Company, interview.company_id)
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
+    company = db.get(Company, membership.company_id)
     decision = (
         db.execute(
             select(RecruiterDecision)
@@ -430,9 +441,8 @@ def get_interview_access_link(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> InterviewAccessLinkRead:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
     return InterviewAccessLinkRead(**interview_access.status(interview).__dict__)
 
 
@@ -442,9 +452,8 @@ def refresh_interview_access_link(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> InterviewAccessLinkRead:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
     status_payload = interview_access.refresh_link(interview)
     log_audit(
         db,
@@ -477,9 +486,8 @@ def revoke_interview_access_link(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> InterviewAccessLinkRead:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
     status_payload = interview_access.revoke_link(interview, actor_id=current_user.id)
     log_audit(
         db,
@@ -555,7 +563,12 @@ def submit_answer(interview_id: str, payload: AnswerSubmitRequest, db: Session =
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
     interview_access.require_valid_access(interview, payload.access_token)
-    question = db.get(InterviewQuestion, payload.question_id)
+    question = db.execute(
+        select(InterviewQuestion).where(
+            InterviewQuestion.id == payload.question_id,
+            InterviewQuestion.interview_id == interview.id,
+        )
+    ).scalar_one_or_none()
     if not question:
         raise HTTPException(status_code=404, detail="Question not found")
     if payload.answer_mode == "voice" and not (payload.transcript_text or payload.answer_text):
@@ -702,6 +715,8 @@ def complete_interview(
 
 @router.get("/{interview_id}/report", response_model=ReportRead)
 def get_interview_report(interview_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> ReportRead:
+    membership = get_primary_membership(current_user, db)
+    require_company_interview(db, membership.company_id, interview_id)
     report = db.execute(select(InterviewReport).where(InterviewReport.interview_id == interview_id)).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="Report not found")
@@ -715,10 +730,9 @@ def recruiter_decision(
     current_user=Depends(require_roles("admin", "recruiter")),
     db: Session = Depends(get_db),
 ) -> RecruiterDecisionResponse:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
-    company = db.get(Company, interview.company_id)
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
+    company = db.get(Company, membership.company_id)
     decision = RecruiterDecision(
         interview_id=interview.id,
         candidate_id=interview.candidate_id,
@@ -799,9 +813,8 @@ def list_hiring_manager_feedback(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> list[HiringManagerFeedbackRead]:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
+    membership = get_primary_membership(current_user, db)
+    require_company_interview(db, membership.company_id, interview_id)
     rows = db.execute(
         select(HiringManagerFeedback, User.full_name)
         .join(User, User.id == HiringManagerFeedback.hiring_manager_id)
@@ -829,9 +842,8 @@ def record_hiring_manager_feedback(
     current_user=Depends(require_roles("admin", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> HiringManagerFeedbackResponse:
-    interview = db.get(Interview, interview_id)
-    if not interview:
-        raise HTTPException(status_code=404, detail="Interview not found")
+    membership = get_primary_membership(current_user, db)
+    interview = require_company_interview(db, membership.company_id, interview_id)
     feedback = HiringManagerFeedback(
         interview_id=interview.id,
         candidate_id=interview.candidate_id,

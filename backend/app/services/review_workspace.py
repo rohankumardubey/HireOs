@@ -34,9 +34,20 @@ from app.schemas import (
 
 
 class CandidateReviewWorkspaceService:
-    def build(self, db: Session, *, candidate_id: str, job_id: str) -> CandidateReviewWorkspaceRead | None:
-        candidate = db.get(Candidate, candidate_id)
-        job = db.get(Job, job_id)
+    def build(
+        self,
+        db: Session,
+        *,
+        company_id: str,
+        candidate_id: str,
+        job_id: str,
+    ) -> CandidateReviewWorkspaceRead | None:
+        candidate = db.execute(
+            select(Candidate).where(Candidate.id == candidate_id, Candidate.company_id == company_id)
+        ).scalar_one_or_none()
+        job = db.execute(
+            select(Job).where(Job.id == job_id, Job.company_id == company_id)
+        ).scalar_one_or_none()
         if not candidate or not job:
             return None
 
@@ -243,7 +254,12 @@ class CandidateReviewWorkspaceService:
 
         entries: list[CalibrationQueueEntryRead] = []
         for candidate_id, job_id in pair_keys:
-            workspace = self.build(db, candidate_id=candidate_id, job_id=job_id)
+            workspace = self.build(
+                db,
+                company_id=company_id,
+                candidate_id=candidate_id,
+                job_id=job_id,
+            )
             if not workspace:
                 continue
 

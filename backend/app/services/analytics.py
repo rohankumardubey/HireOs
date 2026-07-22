@@ -70,7 +70,12 @@ def get_model_quality(db: Session, company_id: str) -> dict:
         .where(Interview.company_id == company_id)
     ) or 0
     overrides = db.scalar(
-        select(func.count(RecruiterDecision.id)).where(RecruiterDecision.override_ai_recommendation.is_(True))
+        select(func.count(RecruiterDecision.id))
+        .join(Candidate, Candidate.id == RecruiterDecision.candidate_id)
+        .where(
+            Candidate.company_id == company_id,
+            RecruiterDecision.override_ai_recommendation.is_(True),
+        )
     ) or 0
     return {
         "average_answer_score": round(float(avg_score), 2),
@@ -78,4 +83,3 @@ def get_model_quality(db: Session, company_id: str) -> dict:
         "human_in_loop": True,
         "compliance_note": "Protected attributes are excluded from scoring logic. Final decisions remain with humans.",
     }
-

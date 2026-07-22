@@ -5,12 +5,18 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.models import CalibrationCase, Candidate, CandidateJobMatch, CandidateResume, CandidateSkill, CompanyMembership, Job, User
 from app.db.session import get_db
-from app.dependencies.auth import get_current_user, get_primary_membership, require_roles
+from app.dependencies.auth import (
+    get_current_user,
+    get_primary_membership,
+    require_company_candidate,
+    require_company_job,
+    require_roles,
+)
 from app.schemas import (
     CalibrationCaseRead,
     CalibrationCaseUpdateRequest,
@@ -67,6 +73,7 @@ async def upload_resume(
     db: Session = Depends(get_db),
 ) -> dict:
     membership = get_primary_membership(current_user, db)
+    candidate = require_company_candidate(db, membership.company_id, candidate_id) if candidate_id else None
     content = await file.read()
     if Path(file.filename or "").suffix.lower() not in {".pdf", ".docx", ".txt"}:
         raise HTTPException(status_code=400, detail="Unsupported file type")
@@ -74,7 +81,6 @@ async def upload_resume(
     redaction_summary = fairness_guard.sanitize_text(text)
     parsed = parse_resume_text(redaction_summary.sanitized_text)
     parsed["compliance"] = redaction_summary.to_dict()
-    candidate = db.get(Candidate, candidate_id) if candidate_id else None
     if not candidate:
         candidate = Candidate(
             company_id=membership.company_id,
@@ -350,11 +356,8 @@ def update_calibration_case(
 
 @router.get("/{candidate_id}", response_model=CandidateRead)
 def get_candidate(candidate_id: str, current_user=Depends(get_current_user), db: Session = Depends(get_db)) -> CandidateRead:
-    candidate = db.execute(
-        select(Candidate).options(selectinload(Candidate.skills), selectinload(Candidate.resumes)).where(Candidate.id == candidate_id)
-    ).scalar_one_or_none()
-    if not candidate:
-        raise HTTPException(status_code=404, detail="Candidate not found")
+    membership = get_primary_membership(current_user, db)
+    candidate = require_company_candidate(db, membership.company_id, candidate_id)
     return CandidateRead.model_validate(candidate)
 
 
@@ -365,7 +368,13 @@ def get_candidate_review_workspace(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> CandidateReviewWorkspaceRead:
-    workspace = review_workspace.build(db, candidate_id=candidate_id, job_id=job_id)
+    membership = get_primary_membership(current_user, db)
+    workspace = review_workspace.build(
+        db,
+        company_id=membership.company_id,
+        candidate_id=candidate_id,
+        job_id=job_id,
+    )
     if not workspace:
         raise HTTPException(status_code=404, detail="Candidate or job not found")
     return workspace
@@ -378,10 +387,9 @@ def match_candidate_to_job(
     current_user=Depends(require_roles("admin", "recruiter", "hiring_manager")),
     db: Session = Depends(get_db),
 ) -> MatchResultRead:
-    candidate = db.execute(select(Candidate).options(selectinload(Candidate.skills)).where(Candidate.id == candidate_id)).scalar_one_or_none()
-    job = db.execute(select(Job).options(selectinload(Job.skills)).where(Job.id == job_id)).scalar_one_or_none()
-    if not candidate or not job:
-        raise HTTPException(status_code=404, detail="Candidate or job not found")
+    membership = get_primary_membership(current_user, db)
+    candidate = require_company_candidate(db, membership.company_id, candidate_id)
+    job = require_company_job(db, membership.company_id, job_id)
     result = ai.match_candidate(candidate, job)
     match = db.execute(
         select(CandidateJobMatch).where(CandidateJobMatch.candidate_id == candidate_id, CandidateJobMatch.job_id == job_id)
